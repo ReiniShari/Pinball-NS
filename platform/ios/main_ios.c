@@ -59,7 +59,8 @@ static MobileApp g_app;
 static bool g_app_ready;
 static MtlRenderer g_mr;
 static UiList g_list;
-static id g_window, g_vc, g_view, g_layer, g_link;
+static id g_window, g_vc, g_view, g_layer, g_link, g_fallback_timer;
+static bool g_display_link_seen;
 static id g_haptic[4];                     /* generator of each UI_HAPTIC_* */
 static double g_scale = 1;                 /* screen pixels per point */
 static int g_w, g_h;
@@ -596,7 +597,10 @@ static void tick(id self, SEL cmd, id link)
 {
     (void)self; (void)cmd;
     void *pool = objc_autoreleasePoolPush();
-    double t = CACurrentMediaTime(), vsync = msg_d(link, "timestamp");
+    if (link) g_display_link_seen = true;
+    double t = CACurrentMediaTime();
+    double vsync = link ? msg_d(link, "timestamp") : t;
+    if (vsync <= 0) vsync = t;
     if (g_app.sound_changed) {
         g_app.sound_changed = false;
         if (g_app.ui.sound) audio_open(); else audio_close();
@@ -638,16 +642,53 @@ static void tick(id self, SEL cmd, id link)
     objc_autoreleasePoolPop(pool);
 }
 
+/* A few iOS runtimes register CADisplayLink successfully but never deliver its selector. */
+static void fallback_timer_start(id target)
+{
+    if (g_fallback_timer) return;
+    g_fallback_timer = MSG(id, (double, id, SEL, id, BOOL), CLASS("NSTimer"),
+                           "timerWithTimeInterval:target:selector:userInfo:repeats:",
+                           1.0 / 60.0, target, SEL_("fallbackTick:"), nil, (BOOL)YES);
+    if (g_fallback_timer)
+        MSG(void, (id, id), msg(CLASS("NSRunLoop"), "mainRunLoop"), "addTimer:forMode:",
+            g_fallback_timer, nsstr("kCFRunLoopCommonModes"));
+}
+
+static void fallback_timer_stop(void)
+{
+    if (g_fallback_timer) msg_void(g_fallback_timer, "invalidate");
+    g_fallback_timer = nil;
+}
+
+static void fallback_tick(id self, SEL cmd, id timer)
+{
+    if (g_display_link_seen) {
+        msg_void(timer, "invalidate");
+        g_fallback_timer = nil;
+        return;
+    }
+    static bool logged;
+    if (!logged) {
+        logged = true;
+        plog("CADisplayLink did not call tick; using NSTimer fallback");
+    }
+    tick(self, cmd, nil);
+}
+
 static void become_active(void)
 {
     import_from_documents();
     pacer_restart(&g_pacer);
     audio_open();
+    g_display_link_seen = false;
     if (g_link) msg_setb(g_link, "setPaused:", false);
+    fallback_timer_start(g_vc);
 }
 
 static void resign_active(void)
 {
+    fallback_timer_stop();
+    g_display_link_seen = false;
     if (g_link) msg_setb(g_link, "setPaused:", true);
     memset(g_touch, 0, sizeof g_touch);
     app_touch(&g_app, UI_CANCEL, 0, 0, 0);
@@ -819,6 +860,7 @@ static void register_classes(void)
     add_method(c, "preferredScreenEdgesDeferringSystemGestures", (void *)vc_edges, "Q@:");
     add_method(c, "supportedInterfaceOrientations", (void *)vc_orientations, "Q@:");
     add_method(c, "tick:", (void *)tick, "v@:@");
+    add_method(c, "fallbackTick:", (void *)fallback_tick, "v@:@");
     add_method(c, "documentPicker:didPickDocumentsAtURLs:", (void *)picker_picked, "v@:@@");
     add_method(c, "documentPickerWasCancelled:", (void *)picker_cancelled, "v@:@");
     objc_registerClassPair(c);
